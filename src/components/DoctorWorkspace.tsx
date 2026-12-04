@@ -79,21 +79,26 @@ export function DoctorWorkspace({ initialPatients }: DoctorWorkspaceProps) {
   );
   const [showQrModal, setShowQrModal] = useState(false);
 
-  const fetchPatientDetails = useCallback(async (curaId: string) => {
-    if (!curaId) return;
-    setLoadingTimeline(true);
-    setLatestPrediction(null);
-    setPredictError("");
-    try {
-      const res = await fetch(`/api/patients/${encodeURIComponent(curaId)}`);
-      if (!res.ok) return;
-      const data = await res.json();
-      setActivePatient(data.patient);
-      setEncounters(data.encounters ?? []);
-    } finally {
-      setLoadingTimeline(false);
-    }
-  }, []);
+  const fetchPatientDetails = useCallback(
+    async (curaId: string, preserveBanner = false) => {
+      if (!curaId) return;
+      setLoadingTimeline(true);
+      if (!preserveBanner) {
+        setLatestPrediction(null);
+      }
+      setPredictError("");
+      try {
+        const res = await fetch(`/api/patients/${encodeURIComponent(curaId)}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        setActivePatient(data.patient);
+        setEncounters(data.encounters ?? []);
+      } finally {
+        setLoadingTimeline(false);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     if (selectedCuraId) {
@@ -145,7 +150,7 @@ export function DoctorWorkspace({ initialPatients }: DoctorWorkspaceProps) {
     }
   }
 
-  async function handleRunPrediction(e: React.FormEvent) {
+async function handleRunPrediction(e: React.FormEvent) {
     e.preventDefault();
     if (!activePatient) return;
     setPredictBusy(true);
@@ -167,11 +172,21 @@ export function DoctorWorkspace({ initialPatients }: DoctorWorkspaceProps) {
           notes: vitalsForm.notes,
         }),
       });
-      const data = await res.json();
+
+      const rawText = await res.text();
+      let data: Record<string, any> = {};
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        setPredictError(`Server returned HTTP ${res.status}: ${rawText.slice(0, 140)}`);
+        return;
+      }
+
       if (!res.ok) {
         setPredictError(data.error || "Validation failed. Check clinical vital bounds.");
         return;
       }
+
       setLatestPrediction({
         curaId: data.curaId,
         riskProbability: data.prediction.riskProbability,
@@ -180,13 +195,19 @@ export function DoctorWorkspace({ initialPatients }: DoctorWorkspaceProps) {
         inferenceLatencyMs: data.prediction.inferenceLatencyMs,
         modelVersion: data.prediction.modelVersion,
       });
+
       setVitalsForm((prev) => ({
         ...prev,
         diagnosis: "",
         prescription: "",
         notes: "",
       }));
-      await fetchPatientDetails(activePatient.cura_id);
+
+      await fetchPatientDetails(activePatient.cura_id, true);
+    } catch (err) {
+      setPredictError(
+        err instanceof Error ? err.message : "Network error while running prediction."
+      );
     } finally {
       setPredictBusy(false);
     }

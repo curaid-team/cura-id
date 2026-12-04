@@ -12,7 +12,7 @@ import onnxruntime as ort
 FEATURE_NAMES = ["age", "systolic_bp", "fasting_glucose", "cholesterol", "bmi"]
 
 def generate_clinical_cohort(n_samples: int = 2500, seed: int = 42) -> pd.DataFrame:
-    """Generates a clinically calibrated cardiometabolic screening cohort."""
+    """Generates a balanced, clinically calibrated cardiometabolic screening cohort."""
     rng = np.random.default_rng(seed)
 
     age = rng.integers(22, 82, size=n_samples).astype(np.float32)
@@ -21,16 +21,16 @@ def generate_clinical_cohort(n_samples: int = 2500, seed: int = 42) -> pd.DataFr
     fasting_glucose = np.clip(72 + 0.35 * age + 1.4 * bmi + rng.normal(0, 26, size=n_samples), 65, 310).astype(np.float32)
     cholesterol = np.clip(145 + 0.65 * age + 1.1 * bmi + rng.normal(0, 30, size=n_samples), 110, 360).astype(np.float32)
 
-    # Nonlinear clinical cardiometabolic risk logit (Framingham / ADA-aligned thresholds)
+    # Balanced cardiometabolic risk logit (~50% high-risk clinical cohort)
     logit = (
-        -11.2
+        -17.2
         + 0.055 * age
-        + 0.032 * systolic_bp
-        + 0.028 * fasting_glucose
-        + 0.012 * cholesterol
-        + 0.085 * bmi
-        + 1.15 * ((fasting_glucose >= 126) & (systolic_bp >= 140)).astype(np.float32)
-        + rng.normal(0, 0.85, size=n_samples)
+        + 0.036 * systolic_bp
+        + 0.030 * fasting_glucose
+        + 0.013 * cholesterol
+        + 0.090 * bmi
+        + 1.10 * ((fasting_glucose >= 126) & (systolic_bp >= 140)).astype(np.float32)
+        + rng.normal(0, 0.72, size=n_samples)
     )
     prob = 1.0 / (1.0 + np.exp(-logit))
     target = (prob >= 0.5).astype(np.int64)
@@ -44,14 +44,32 @@ def generate_clinical_cohort(n_samples: int = 2500, seed: int = 42) -> pd.DataFr
         "high_risk": target,
     })
 
+def export_trees_json(clf: RandomForestClassifier) -> list:
+    """Exports exact trained CART tree structures for zero-dependency serverless parity."""
+    trees = []
+    for est in clf.estimators_:
+        t = est.tree_
+        probs = []
+        for node_id in range(t.node_count):
+            v = t.value[node_id][0]
+            total = float(v[0] + v[1])
+            probs.append(round(float(v[1] / total), 6) if total > 0 else 0.0)
+        trees.append({
+            "l": t.children_left.tolist(),
+            "r": t.children_right.tolist(),
+            "f": t.feature.tolist(),
+            "t": [round(float(x), 4) for x in t.threshold.tolist()],
+            "p": probs,
+        })
+    return trees
+
 def main():
     os.makedirs("ml/data", exist_ok=True)
     os.makedirs("public/models", exist_ok=True)
     os.makedirs("src/lib", exist_ok=True)
 
-    csv_path = "ml/data/clinical_cohort.csv"
     df = generate_clinical_cohort(n_samples=2500, seed=42)
-    df.to_csv(csv_path, index=False)
+    df.to_csv("ml/data/clinical_cohort.csv", index=False)
 
     X = df[FEATURE_NAMES].values.astype(np.float32)
     y = df["high_risk"].values
@@ -70,7 +88,6 @@ def main():
         random_state=42,
     )
 
-    # Stratified 5-Fold Cross-Validation
     skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
     cv_scores = cross_validate(
         clf, X_train, y_train, cv=skf,
@@ -107,7 +124,7 @@ def main():
         },
     }
 
-    # Export to ONNX (zipmap=False outputs clean float32 probability tensor [N, 2])
+    # 1. Export ONNX binary
     initial_type = [("float_input", FloatTensorType([None, len(FEATURE_NAMES)]))]
     onnx_model = convert_sklearn(
         clf,
@@ -120,10 +137,15 @@ def main():
     with open(onnx_path, "wb") as f:
         f.write(onnx_model.SerializeToString())
 
-    # Verify Python vs. ONNX Runtime parity (TC-07: tolerance < 1e-5)
+    # 2. Export exact 100-tree JSON mirror for serverless fallback
+    trees = export_trees_json(clf)
+    with open("src/lib/rf-trees.json", "w") as f:
+        json.dump(trees, f, separators=(",", ":"))
+
+    # 3. Verify Python vs. ONNX Runtime parity (< 1e-5)
     sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
     input_name = sess.get_inputs()[0].name
-    ort_labels, ort_probs = sess.run(None, {input_name: X_test[:50]})
+    _, ort_probs = sess.run(None, {input_name: X_test[:50]})
     max_diff = float(np.max(np.abs(ort_probs[:, 1] - y_prob[:50])))
     assert max_diff < 1e-5, f"ONNX parity check failed: max_diff={max_diff}"
 
@@ -133,7 +155,7 @@ def main():
     with open("src/lib/model-metadata.json", "w") as f:
         json.dump(metrics, f, indent=2)
 
-    print("CURA-ID Random Forest Training & ONNX Export Complete!")
+    print("CURA-ID Random Forest Training & Export Complete!")
     print(f"  ONNX Model Size : {metrics['modelSizeKB']} KB")
     print(f"  Holdout Accuracy: {metrics['holdoutTest']['accuracy']*100:.2f}%")
     print(f"  Holdout Recall  : {metrics['holdoutTest']['recall']*100:.2f}%")

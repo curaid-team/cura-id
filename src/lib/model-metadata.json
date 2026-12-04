@@ -10,36 +10,36 @@
     "bmi"
   ],
   "featureImportances": {
-    "age": 0.2669,
-    "systolic_bp": 0.2717,
-    "fasting_glucose": 0.2693,
-    "cholesterol": 0.0694,
-    "bmi": 0.1227
+    "age": 0.3239,
+    "systolic_bp": 0.2419,
+    "fasting_glucose": 0.2925,
+    "cholesterol": 0.0736,
+    "bmi": 0.0681
   },
   "cv5FoldMean": {
-    "accuracy": 0.9865,
-    "precision": 0.9924,
-    "recall": 0.9939,
-    "f1": 0.9932,
-    "rocAuc": 0.9768
+    "accuracy": 0.91,
+    "precision": 0.9091,
+    "recall": 0.9101,
+    "f1": 0.9093,
+    "rocAuc": 0.9739
   },
   "holdoutTest": {
-    "accuracy": 0.99,
-    "precision": 0.9939,
-    "recall": 0.996,
-    "f1": 0.9949,
-    "rocAuc": 0.9774,
+    "accuracy": 0.904,
+    "precision": 0.931,
+    "recall": 0.871,
+    "f1": 0.9,
+    "rocAuc": 0.9695,
     "confusionMatrix": [
       [
-        3,
-        3
+        236,
+        16
       ],
       [
-        2,
-        492
+        32,
+        216
       ]
     ]
   },
-  "onnxParityMaxDiff": 6.889676982257953e-07,
-  "modelSizeKB": 125.97
+  "onnxParityMaxDiff": 7.125750177694457e-07,
+  "modelSizeKB": 698.4
 }

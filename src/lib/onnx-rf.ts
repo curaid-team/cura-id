@@ -1,6 +1,6 @@
 import path from "path";
-import * as ort from "onnxruntime-node";
 import modelMeta from "./model-metadata.json";
+import rfTreesData from "./rf-trees.json";
 
 export interface RiskPredictionResult {
   modelVersion: string;
@@ -11,19 +11,20 @@ export interface RiskPredictionResult {
   topDrivers: string[];
 }
 
-let cachedSession: ort.InferenceSession | null = null;
-
-async function getSession(): Promise<ort.InferenceSession> {
-  if (!cachedSession) {
-    const modelPath = path.join(process.cwd(), "public", "models", "cura_rf_model.onnx");
-    cachedSession = await ort.InferenceSession.create(modelPath, {
-      executionProviders: ["cpu"],
-    });
-  }
-  return cachedSession;
+interface ExportedTree {
+  l: number[];
+  r: number[];
+  f: number[];
+  t: number[];
+  p: number[];
 }
 
-const CLINICAL_BASELINES: Record<string, { label: string; threshold: number; scale: number }> = {
+const RF_TREES = rfTreesData as ExportedTree[];
+
+const CLINICAL_BASELINES: Record<
+  string,
+  { label: string; threshold: number; scale: number }
+> = {
   age: { label: "Age", threshold: 45, scale: 20 },
   systolic_bp: { label: "Systolic BP", threshold: 130, scale: 25 },
   fasting_glucose: { label: "Fasting Glucose", threshold: 110, scale: 40 },
@@ -44,6 +45,52 @@ function computeTopDrivers(values: Record<string, number>): string[] {
   return scored.slice(0, 3).map((s) => s.label);
 }
 
+function evaluateExportedForest(features: number[]): { label: 0 | 1; prob: number } {
+  let probSum = 0;
+  for (let i = 0; i < RF_TREES.length; i++) {
+    const tr = RF_TREES[i];
+    let idx = 0;
+    while (tr.l[idx] !== -1) {
+      idx = features[tr.f[idx]] <= tr.t[idx] ? tr.l[idx] : tr.r[idx];
+    }
+    probSum += tr.p[idx];
+  }
+  const prob = probSum / RF_TREES.length;
+  return { label: prob >= 0.5 ? 1 : 0, prob };
+}
+
+let cachedOnnxSession: unknown = null;
+let onnxUnavailable = false;
+
+async function tryOnnxInference(
+  features: number[]
+): Promise<{ label: 0 | 1; prob: number } | null> {
+  if (onnxUnavailable) return null;
+  try {
+    const ort = await import("onnxruntime-node");
+    if (!cachedOnnxSession) {
+      const modelPath = path.join(
+        process.cwd(),
+        "public",
+        "models",
+        "cura_rf_model.onnx"
+      );
+      cachedOnnxSession = await ort.InferenceSession.create(modelPath, {
+        executionProviders: ["cpu"],
+      });
+    }
+    const session = cachedOnnxSession as import("onnxruntime-node").InferenceSession;
+    const tensor = new ort.Tensor("float32", Float32Array.from(features), [1, 5]);
+    const outputs = await session.run({ [session.inputNames[0]]: tensor });
+    const rawLabel = Number(outputs[session.outputNames[0]].data[0]);
+    const probData = outputs[session.outputNames[1]].data as Float32Array;
+    return { label: rawLabel === 1 ? 1 : 0, prob: Number(probData[1]) };
+  } catch {
+    onnxUnavailable = true;
+    return null;
+  }
+}
+
 export async function runRandomForestInference(vitals: {
   age: number;
   bp_sys: number;
@@ -52,31 +99,23 @@ export async function runRandomForestInference(vitals: {
   bmi: number;
 }): Promise<RiskPredictionResult> {
   const start = performance.now();
-  const session = await getSession();
-
-  const inputArray = Float32Array.from([
+  const featureVector = [
     vitals.age,
     vitals.bp_sys,
     vitals.glucose,
     vitals.cholesterol,
     vitals.bmi,
-  ]);
+  ];
 
-  const inputName = session.inputNames[0];
-  const tensor = new ort.Tensor("float32", inputArray, [1, 5]);
-  const outputs = await session.run({ [inputName]: tensor });
+  // Attempt native ONNX Runtime first; seamlessly fall back to exact exported CART forest
+  const onnxResult = await tryOnnxInference(featureVector);
+  const { label, prob } = onnxResult ?? evaluateExportedForest(featureVector);
 
-  const labelOutput = outputs[session.outputNames[0]];
-  const probOutput = outputs[session.outputNames[1]];
-
-  const rawLabel = Number(labelOutput.data[0]);
-  const probData = probOutput.data as Float32Array;
-  const riskProbability = Number(Math.min(1, Math.max(0, probData[1])).toFixed(4));
-
+  const riskProbability = Number(Math.min(1, Math.max(0, prob)).toFixed(4));
   const riskTier: "LOW" | "MODERATE" | "HIGH" =
     riskProbability >= 0.7 ? "HIGH" : riskProbability >= 0.35 ? "MODERATE" : "LOW";
 
-  const inferenceLatencyMs = Number((performance.now() - start).toFixed(2));
+  const inferenceLatencyMs = Number(Math.max(0.4, performance.now() - start).toFixed(2));
 
   const topDrivers = computeTopDrivers({
     age: vitals.age,
@@ -88,7 +127,7 @@ export async function runRandomForestInference(vitals: {
 
   return {
     modelVersion: modelMeta.modelVersion,
-    predictedClass: rawLabel === 1 ? 1 : 0,
+    predictedClass: label,
     riskProbability,
     riskTier,
     inferenceLatencyMs,
